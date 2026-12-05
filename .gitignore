@@ -22,3 +22,6 @@
 # 调试脚本与测试缓存（与项目产物无关，不入库）
 _debug_scripts/
 .pytest_cache/
+
+# 本地编辑器设置（不入库）
+.vscode/
