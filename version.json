@@ -1,6 +1,6 @@
 {
-  "version": "1.4.10",
-  "release_date": "2026-10-03",
-  "changelog": "- 优化了readme文档的抓取，现在任何用户都可以快速查看到readme文档了\n- 修复了一些用户无法获取在线Mod数据的问题",
+  "version": "1.4.11",
+  "release_date": "2026-12-05",
+  "changelog": "- 修复了两个相似文件名的mod被当成同一个，导致都出现“待更新”的问题。",
   "quark_link": "https://pan.quark.cn/s/033d87a393ee"
 }

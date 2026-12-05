@@ -38,6 +38,8 @@ from core.install_manager import (calc_file_sha256, install_zip,
                                   sanitize_mod_name, verify_zip_sha256)
 from core.installer import load_metadata, update_mod_metadata
 from utils.common import get_download_dir, get_mods_dir, load_quark_cookie
+from utils.mod_names import (best_match, exact_key, loose_key, loose_counts,
+                             name_in_set)
 
 
 # ==================== 多任务并发控制 ====================
@@ -52,13 +54,13 @@ from utils.common import get_download_dir, get_mods_dir, load_quark_cookie
 #    必须跨线程串行（元数据是整体读改写，非原子），防止竞态丢记录/损坏。
 _DL_COND_GUARD = threading.Lock()
 _DL_CONDS: dict = {}
-_DL_STATES: dict = {}   # _name_norm(name) -> {"phase":"downloading"} | {"phase":"done","res":...}
+_DL_STATES: dict = {}   # exact_key(name) -> {"phase":"downloading"} | {"phase":"done","res":...}
 _INSTALL_LOCK = threading.RLock()
 
 
 def _dl_condition(name: str):
-    """按归一化 Mod 名返回全局条件锁（同依赖的下载/复用互斥，异依赖并行不互斥）"""
-    key = _name_norm(name)
+    """按精确 Mod 名返回全局条件锁（同依赖下载/复用互斥，不同 Mod 绝不共用）"""
+    key = exact_key(name)
     with _DL_COND_GUARD:
         cond = _DL_CONDS.setdefault(key, threading.Condition())
     return cond
@@ -67,16 +69,19 @@ def _dl_condition(name: str):
 # ==================== 名称 / 状态小工具 ====================
 
 def _name_norm(name: str) -> str:
-    """把 Mod 名归一化（去掉空格/横线/下划线/点并转小写），用于文件夹/依赖名比对"""
-    return re.sub(r"[ \-_\.]", "", (name or "").lower())
+    """兼容旧调用；身份比对请用 exact_key / best_match。"""
+    return loose_key(name)
 
 
-def installed_mod_set(game_path: str) -> set:
-    """
-    扫描游戏 Mods 目录（含 Disabled），返回「已安装 Mod 名称的归一化集合」。
-    顶层目录 / 顶层单文件 dll 均视为一个 Mod；.metadata.json 等隐藏文件忽略。
+def installed_mod_set(game_path: str, known_names=None) -> set:
+    """扫描 Mods/Disabled，返回已安装 Mod 的名称 key 集合。
+
+    集合里先放「精确名（casefold）」；只有在已知名称范围内不产生歧义时，
+    才额外放「宽松 key（去空格/标点）」。Back Dash 与 Backdash 因此不会被
+    折叠成同一个 Mod。
     """
     result = set()
+    entries = set()
     mods_dir = get_mods_dir(game_path)
     if not os.path.isdir(mods_dir):
         return result
@@ -91,57 +96,54 @@ def installed_mod_set(game_path: str) -> set:
                 continue
             p = os.path.join(directory, item)
             if os.path.isdir(p):
-                result.add(_name_norm(item))
+                entries.add(item)
             elif item.lower().endswith(".dll"):
-                result.add(_name_norm(os.path.splitext(item)[0]))
+                entries.add(os.path.splitext(item)[0])
 
     _scan(mods_dir)
     _scan(os.path.join(mods_dir, "Disabled"))
 
-    # 同时纳入 .metadata.json 里记录的已装 Mod：覆盖「文件夹名与 XML 发布名不一致」
-    # 的情况（例如旧版代码用 zip 内部目录名装包，或作者打包目录名与发布名不同）。
-    # 这样依赖 Mod 即使文件夹名和发布名对不上，也能正确识别为「已安装」。
-    # 重要：仅当目录中仍存在对应实体（文件夹或 dll）时才纳入；用户手动删除后不应残留。
+    # .metadata.json 里记录的已装 Mod：仅当对应实体仍存在才纳入。
     try:
         md = load_metadata(game_path)
         if isinstance(md, dict):
             for key in md:
-                if isinstance(md[key], dict):
-                    norm_key = _name_norm(key)
-                    # 检查 Mods / Disabled 下是否有同名文件夹或 dll
-                    found = False
-                    for base in (mods_dir, os.path.join(mods_dir, "Disabled")):
-                        if not os.path.isdir(base):
-                            continue
-                        try:
-                            for entry in os.listdir(base):
-                                if _name_norm(entry) == norm_key:
-                                    p = os.path.join(base, entry)
-                                    if os.path.isdir(p) or (
-                                        os.path.isfile(p) and entry.lower().endswith(".dll")
-                                    ):
-                                        found = True
-                                        break
-                        except OSError:
-                            pass
-                        if found:
-                            break
-                    if found:
-                        result.add(norm_key)
+                if not isinstance(md[key], dict):
+                    continue
+                for base in (mods_dir, os.path.join(mods_dir, "Disabled")):
+                    if not os.path.isdir(base):
+                        continue
+                    try:
+                        for entry in os.listdir(base):
+                            if exact_key(entry) != exact_key(key):
+                                continue
+                            p = os.path.join(base, entry)
+                            if os.path.isdir(p) or (
+                                    os.path.isfile(p) and entry.lower().endswith(".dll")):
+                                entries.add(key)
+                                break
+                    except OSError:
+                        pass
     except Exception:  # noqa: BLE001
         pass
 
+    for name in entries:
+        result.add(exact_key(name))
+    counts = loose_counts(known_names if known_names is not None else entries)
+    for name in entries:
+        k = loose_key(name)
+        if k and counts[k] == 1:
+            result.add(k)
     return result
 
 
 def local_package_sha(game_path: str, mod_name: str) -> str:
-    """读取某 Mod 上次安装来源 zip 的 sha（.metadata.json 的 package_sha256），无则空串"""
+    """读取某 Mod 上次安装来源 zip 的 sha；精确名优先，碰撞时不读别人的记录。"""
     md = load_metadata(game_path)
-    target = _name_norm(mod_name)
-    for key, info in md.items():
-        if _name_norm(key) == target and isinstance(info, dict):
-            return (info.get("package_sha256") or "").strip().upper()
-    return ""
+    key = best_match(md.keys(), mod_name)
+    if not key or not isinstance(md[key], dict):
+        return ""
+    return (md[key].get("package_sha256") or "").strip().upper()
 
 
 def already_installed_same(game_path: str, mod_name: str, remote_sha: str) -> str:
@@ -156,15 +158,14 @@ def already_installed_same(game_path: str, mod_name: str, remote_sha: str) -> st
     if not remote_sha:
         return ""
     md = load_metadata(game_path)
-    target = _name_norm(mod_name)
-    mods_dir = get_mods_dir(game_path)
-    for key, info in md.items():
-        if not (isinstance(info, dict) and _name_norm(key) == target):
-            continue
-        if (info.get("package_sha256") or "").strip().upper() == remote_sha:
-            # 目录必须真实存在：防 metadata 残留（用户手动删了 Mod 文件夹）导致误跳过
-            if os.path.isdir(os.path.join(mods_dir, key)):
-                return key
+    key = best_match(md.keys(), mod_name)
+    if not key or not isinstance(md[key], dict):
+        return ""
+    if (md[key].get("package_sha256") or "").strip().upper() != remote_sha:
+        return ""
+    # 目录必须真实存在：防 metadata 残留（用户手动删了 Mod 文件夹）导致误跳过
+    if os.path.isdir(os.path.join(get_mods_dir(game_path), key)):
+        return key
     return ""
 
 
@@ -233,19 +234,19 @@ def collect_install_plan(game_path: str, mod_name: str, resolver=None,
                   依赖是否缺失仍按游戏 Mods 目录判断，不会被强制重装。
     :return: {tasks: [mod_info, ...], missing_links: [名称], offline_deps: [名称]}
     """
-    installed = installed_mod_set(game_path)
+    all_mods = getattr(resolver, "mod_data_by_name", {}) if resolver else {}
+    target_key = exact_key(mod_name)
+    installed = installed_mod_set(game_path, known_names=list(all_mods.keys()))
     tasks: List[dict] = []
     seen = set()
     missing_links: List[str] = []   # 在列表里但没配 QLink 的依赖
     offline_deps: List[str] = []    # 不在在线列表里的依赖（需手动处理）
-    all_mods = getattr(resolver, "mod_data_by_name", {}) if resolver else {}
-    target_key = _name_norm(mod_name)
 
     def _dfs(name: str):
         if name in seen:
             return
         # 强制（更新）时放过目标 Mod 本身；其余已安装的一律跳过
-        if _name_norm(name) in installed and not (force and _name_norm(name) == target_key):
+        if name_in_set(installed, name) and not (force and exact_key(name) == target_key):
             return
         seen.add(name)
         info = all_mods.get(name)
@@ -260,7 +261,7 @@ def collect_install_plan(game_path: str, mod_name: str, resolver=None,
     _dfs(mod_name)
 
     # 无法自动安装的依赖：仅保留真正缺失（未安装）的
-    missing_links = [n for n in offline_deps if _name_norm(n) not in installed]
+    missing_links = [n for n in offline_deps if not name_in_set(installed, n)]
     # 列表里有条目但没配链接的缺失依赖
     no_link = []
     for info in tasks:
@@ -298,23 +299,30 @@ def _pick_package(paths: List[str], mod_info: dict) -> str:
         # 唯一 zip：仍需确认文件名与 Mod 名相关，防止分享内容错乱导致装错包
         picked = zips[0]
         fname = os.path.basename(picked)
-        mod_base = _name_norm(mod_info.get("name") or "")
-        file_stem = _name_norm(os.path.splitext(fname)[0])
-        # 文件名归一化后完全一致，或 Mod 名是文件名子串（反之亦然）→ 认可
-        if mod_base and file_stem and mod_base != file_stem \
-                and mod_base not in file_stem and file_stem not in mod_base:
-            raise QuarkError(
-                f"分享里只有一个 zip「{fname}」，但文件名与 Mod 名"
-                f"「{mod_info.get('name', '')}」完全不匹配，可能是分享链接配置错误。"
-                f"请在 XML 的 <DownloadName> 指定要安装的文件")
+        mod_name = mod_info.get("name") or ""
+        stem = os.path.splitext(fname)[0]
+        mod_exact, file_exact = exact_key(mod_name), exact_key(stem)
+        if mod_exact and file_exact and mod_exact != file_exact \
+                and mod_exact not in file_exact and file_exact not in mod_exact:
+            mod_loose, file_loose = loose_key(mod_name), loose_key(stem)
+            if mod_loose and file_loose and mod_loose != file_loose \
+                    and mod_loose not in file_loose and file_loose not in mod_loose:
+                raise QuarkError(
+                    f"分享里只有一个 zip「{fname}」，但文件名与 Mod 名"
+                    f"「{mod_name}」完全不匹配，可能是分享链接配置错误。"
+                    f"请在 XML 的 <DownloadName> 指定要安装的文件")
         return picked
 
-    # 多个 zip：优先挑文件名与 Mod 名一致的
-    base = _name_norm(mod_info.get("name") or "")
+    # 多个 zip：先精确名，再宽松名（且宽松名只能唯一命中）
+    base = exact_key(mod_info.get("name") or "")
     for p in zips:
-        stem = _name_norm(os.path.splitext(os.path.basename(p))[0])
-        if base and stem == base:
+        if base and exact_key(os.path.splitext(os.path.basename(p))[0]) == base:
             return p
+    loose_base = loose_key(mod_info.get("name") or "")
+    loose_hits = [p for p in zips
+                  if loose_base and loose_key(os.path.splitext(os.path.basename(p))[0]) == loose_base]
+    if len(loose_hits) == 1:
+        return loose_hits[0]
     names = "、".join(os.path.basename(p) for p in zips)
     raise QuarkError(f"分享里包含多个 zip（{names}），请在 XML 的 <DownloadName> 指定要安装的安装包")
 
@@ -357,7 +365,7 @@ def _pick_cached_zip(mod_info: dict) -> Optional[str]:
     wanted = {(mod_info.get("download_name") or "").strip().lower()}
     sanitized = sanitize_mod_name(name).lower()
     collapsed = re.sub(r"[\s\-_]+", "", sanitized)
-    for base in {sanitized, collapsed}:
+    for base in {exact_key(name), sanitized, collapsed}:
         if base:
             wanted.add(base + ".zip")
             wanted.add(base + ".dll")
@@ -368,22 +376,23 @@ def _pick_cached_zip(mod_info: dict) -> Optional[str]:
     return None
 
 
-def purge_local_packages(mod_name: str) -> List[str]:
+def purge_local_packages(mod_name: str, known_names=None) -> List[str]:
     """
-    删除 downloads/ 里属于该 Mod 的旧安装包（zip / dll，以及残留的 .part），
-    返回被删除的文件名列表。
+    删除 downloads/ 里属于该 Mod 的旧安装包（zip / dll，以及残留的 .part）。
 
-    用于「更新安装」场景：保证 downloads 里只保留最新下载的那一份，
-    不会既留旧包又把旧包装回去。匹配规则（避免误伤同前缀的其它 Mod）：
-      - 文件名去掉空格/连字符/下划线后与 Mod 名完全相同；或
-      - 以 Mod 名开头，且紧随其后的字符不是字母/数字（如 -v1.2、(1)、.zip）
+    精确名优先；仅当没有其他 Mod 与它共享同一个宽松 key 时，才允许宽松匹配，
+    避免更新 Back Dash 时把 Backdash 的缓存包也删掉。
     """
     dl_dir = get_download_dir()
     if not os.path.isdir(dl_dir):
         return []
-    key = re.sub(r"[\s\-_]+", "", sanitize_mod_name(mod_name).lower())
+    base = sanitize_mod_name(mod_name)
+    key = exact_key(base)
+    collapsed = loose_key(base)
     if not key:
         return []
+    ambiguous = any(n and n != mod_name and loose_key(n) == collapsed
+                    for n in (known_names or []))
     removed: List[str] = []
     for root, _dirs, files in os.walk(dl_dir):
         for f in files:
@@ -391,13 +400,13 @@ def purge_local_packages(mod_name: str) -> List[str]:
             if not low.endswith((".zip", ".dll", ".part")):
                 continue
             stem = os.path.splitext(f)[0]
-            collapsed = re.sub(r"[\s\-_]+", "", stem).lower()
-            hit = False
-            if collapsed == key:
-                hit = True
-            elif low.startswith(key):
-                tail = low[len(key):]
-                hit = (not tail) or (not tail[0].isalnum())
+            es = exact_key(stem)
+            hit = es == key or (es.startswith(key) and not es[len(key):len(key) + 1].isalnum())
+            if not hit and not ambiguous:
+                ls = loose_key(stem)
+                hit = (ls == collapsed or
+                       (ls.startswith(collapsed) and
+                        not ls[len(collapsed):len(collapsed) + 1].isalnum()))
             if not hit:
                 continue
             try:
@@ -558,7 +567,7 @@ def _download_task(cookie: str, game_path: str, mod_info: dict,
     :return: {"zip": 路径} 或 {"skip": 已装目录}
     """
     name = mod_info["name"]
-    key = _name_norm(name)
+    key = exact_key(name)
     cond = _dl_condition(name)
     while True:
         with cond:

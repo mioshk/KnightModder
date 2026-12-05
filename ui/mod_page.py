@@ -49,6 +49,8 @@ from urllib.parse import urljoin, quote
 from utils import get_mods_dir
 from core import disable_mod, enable_mod, delete_mod, is_mod_enabled
 from ui.md_render import MarkdownBrowser, collect_image_widths, lookup_url, render_markdown
+from utils.mod_names import (best_match, exact_key, loose_key, loose_counts,
+                             name_in_set)
 
 try:  # 精简安装可能不带 QtSvg：图标渲染时优雅降级为文字
     from PySide6.QtSvg import QSvgRenderer
@@ -107,9 +109,8 @@ def parse_modlog(_path=None):
 
 
 def normalize_name(name):
-    name = name.lower()
-    name = re.sub(r'[ \-_\.]', '', name)
-    return name
+    """宽松归一化（兼容旧调用）；身份比对请用 utils.mod_names 的精确优先工具。"""
+    return loose_key(name)
 
 
 def normalize_version(version):
@@ -272,21 +273,26 @@ def find_mod_dir(game_path, mod_name):
     if not os.path.isdir(mods_dir):
         return ""
 
-    target = normalize_name(mod_name)
     for base in (mods_dir, os.path.join(mods_dir, "Disabled")):
         if not os.path.isdir(base):
             continue
         try:
-            for entry in os.listdir(base):
-                p = os.path.join(base, entry)
-                if os.path.isdir(p) and normalize_name(entry) == target:
-                    return p
-                # 散装 dll：Mod 名与文件名（去扩展名）一致时，打开它所在目录
-                if (os.path.isfile(p) and entry.lower().endswith(".dll")
-                        and normalize_name(os.path.splitext(entry)[0]) == target):
-                    return base
+            entries = os.listdir(base)
         except OSError:
             continue
+        hit = best_match(entries, mod_name)
+        if hit:
+            p = os.path.join(base, hit)
+            if os.path.isdir(p):
+                return p
+            if os.path.isfile(p) and p.lower().endswith(".dll"):
+                return base
+        # 散装 dll：文件名与 Mod 名宽松一致时，打开它所在目录
+        for entry in entries:
+            p = os.path.join(base, entry)
+            if (os.path.isfile(p) and entry.lower().endswith(".dll")
+                    and loose_key(os.path.splitext(entry)[0]) == loose_key(mod_name)):
+                return base
     return ""
 
 
@@ -363,14 +369,9 @@ def find_mod_config_file(game_path, mod_name):
         for stem in cands:
             if stem in stem_map:
                 return stem_map[stem]
-            low = stem.lower()
-            for k, v in stem_map.items():
-                if k.lower() == low:
-                    return v
-        targets = {normalize_name(s) for s in cands}
-        for k, v in stem_map.items():
-            if normalize_name(k) in targets:
-                return v
+            hit = best_match(stem_map.keys(), stem)
+            if hit:
+                return stem_map[hit]
 
     # 2) 兜底：Mod 安装目录内的 json
     if not game_path:
@@ -382,18 +383,17 @@ def find_mod_config_file(game_path, mod_name):
     if not os.path.isdir(mods_dir):
         return ""
 
-    target = normalize_name(mod_name)
     dirs = []
     for base in (mods_dir, os.path.join(mods_dir, "Disabled")):
         if not os.path.isdir(base):
             continue
         try:
-            for entry in os.listdir(base):
-                p = os.path.join(base, entry)
-                if os.path.isdir(p) and normalize_name(entry) == target:
-                    dirs.append(p)
+            entries = os.listdir(base)
         except OSError:
             continue
+        hit = best_match(entries, mod_name)
+        if hit and os.path.isdir(os.path.join(base, hit)):
+            dirs.append(os.path.join(base, hit))
 
     named = (
         f"{mod_name}.GlobalSettings.json",
@@ -3645,13 +3645,21 @@ class ModPage(QWidget):
 
             resolver = self.parent.resolver if self.parent and hasattr(self.parent, 'resolver') else None
 
-            # 建立「归一化名 -> 在线 Mod」映射，用于判断本地 Mod 是否有更新
+            # 建立「名称 -> 在线 Mod」映射：精确名优先，宽松 key 只在无歧义时加入
+            online_by_name = {}
             online_by_norm = {}
             if resolver and hasattr(resolver, 'mod_data'):
+                names = [info.get('name', '') for info in resolver.mod_data if info.get('name')]
+                counts = loose_counts(names)
                 for info in resolver.mod_data:
                     nm = info.get('name', '')
-                    if nm:
-                        online_by_norm[normalize_name(nm)] = info
+                    if not nm:
+                        continue
+                    online_by_name[nm] = info
+                    online_by_norm.setdefault(nm, info)
+                    k = loose_key(nm)
+                    if counts[k] == 1:
+                        online_by_norm.setdefault(k, info)
 
             from core.online_install import local_package_sha
 
@@ -3666,7 +3674,10 @@ class ModPage(QWidget):
 
                 # 是否有可用更新：本地安装包 sha 与在线发布 sha 不一致
                 has_update = False
-                online_info = online_by_norm.get(normalize_name(mod_name))
+                online_info = online_by_name.get(mod_name)
+                if not online_info:
+                    key = best_match(online_by_norm.keys(), mod_name)
+                    online_info = online_by_norm.get(key) if key else None
                 if online_info:
                     online_sha = (online_info.get('sha256') or '').strip().upper()
                     if online_sha:
@@ -4278,7 +4289,9 @@ class OnlineModPage(QWidget):
                 return
 
             from core.online_install import installed_mod_set, local_package_sha
-            installed = installed_mod_set(self._game_path) if self._game_path else set()
+            known_names = [m.get('name', '') for m in mod_data if m.get('name')]
+            installed = (installed_mod_set(self._game_path, known_names=known_names)
+                         if self._game_path else set())
             found_mods = []
 
             for mod_info in mod_data:
@@ -4288,12 +4301,11 @@ class OnlineModPage(QWidget):
 
                 chinese_name = mod_info.get('chinese_name', '')
                 online_sha = (mod_info.get('sha256') or '').strip().upper()
-                normalized_online = normalize_name(mod_name)
 
                 # 「已安装」只看游戏 Mods / Disabled 目录里是否真实存在该 Mod。
                 # 「待更新」仅按线上包 sha 与本地安装记录比对；无 sha 时不参考 ModLog，
                 # 直接视为已是最新（保持“已安装”）。
-                in_folder = normalized_online in installed
+                in_folder = name_in_set(installed, mod_name)
                 is_installed = in_folder
                 has_update = False
 
@@ -4549,12 +4561,18 @@ class OnlineModPage(QWidget):
         self._show_mod_detail(mod_name)
 
     def select_mod_by_name(self, mod_name):
-        """按（归一化）名称在在线列表中选中并展开某 Mod 的详情，找不到返回 False。"""
-        target = normalize_name(mod_name)
+        """按名称在在线列表中选中并展开某 Mod 的详情：精确名优先，找不到返回 False。"""
+        for i in range(self.mod_list.count()):
+            item = self.mod_list.item(i)
+            if item.data(Qt.UserRole) == mod_name:
+                self.mod_list.setCurrentRow(i)
+                self._on_item_clicked(item, allow_toggle=False)
+                return True
+        target = loose_key(mod_name)
         for i in range(self.mod_list.count()):
             item = self.mod_list.item(i)
             mn = item.data(Qt.UserRole)
-            if mn and normalize_name(mn) == target:
+            if mn and loose_key(mn) == target:
                 self.mod_list.setCurrentRow(i)
                 self._on_item_clicked(item, allow_toggle=False)
                 return True
@@ -4684,7 +4702,8 @@ class OnlineModPage(QWidget):
         # 更新安装：先清掉 downloads 里该 Mod 的旧包（必须在缓存预判之前，
         # 否则会把旧包当成"本地缓存命中"又装回去）
         if force:
-            purged = purge_local_packages(mod_name)
+            known = list(getattr(resolver, 'mod_data_by_name', {}).keys())
+            purged = purge_local_packages(mod_name, known_names=known)
             if purged and parent and hasattr(parent, '_log'):
                 parent._log(f"🧹 已清理旧安装包：{'、'.join(purged)}", "info")
 
@@ -4885,6 +4904,8 @@ class OnlineModPage(QWidget):
             if not self._game_path:
                 return False
             from core.online_install import installed_mod_set
-            return normalize_name(mod_name) in installed_mod_set(self._game_path)
+            resolver = getattr(self.parent, 'resolver', None) if self.parent else None
+            known = list(getattr(resolver, 'mod_data_by_name', {}).keys()) if resolver else []
+            return name_in_set(installed_mod_set(self._game_path, known_names=known), mod_name)
         except Exception:
             return False

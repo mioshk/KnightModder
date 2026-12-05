@@ -19,6 +19,7 @@ from typing import List, Set, Dict, Optional, Callable
 from config import MODLINKS_URL_CDN, MODLINKS_URL_RAW, MODLINKS_URLS, MODLINKS_FRESH_URLS, STEAM_APPID, STEAM_RUN_URL, get_base_dir
 from utils.common import get_game_exe_path, get_managed_dir, get_mods_dir, get_download_dir, load_quark_cookie, get_system_type, safe_requests_get, fetch_remote_content, is_steam_official_path, get_builtin_path
 from core.quark import QuarkClient, QuarkError
+from utils.mod_names import best_match
 
 # 随软件内置的离线资源（打进 exe，无需联网/夸克下载）：
 #   - 1.5.78 原版 Assembly-CSharp.dll：还原 API 时直接覆盖回游戏目录
@@ -125,17 +126,16 @@ def remove_mod_metadata(game_path, mod_name):
 
 def get_mod_version_from_metadata(game_path, mod_name):
     """
-    获取本地模组的版本号（从元数据读取）
+    获取本地模组的版本号（从元数据读取），精确名优先。
     :param game_path: 游戏根目录
     :param mod_name: 模组名称
     :return: 版本号字符串，不存在则返回None
     """
     metadata = load_metadata(game_path)
-    target = re.sub(r"[ \-_\.]", "", (mod_name or "").lower())
-    for key, info in metadata.items():
-        if re.sub(r"[ \-_\.]", "", (key or "").lower()) == target and isinstance(info, dict):
-            return info.get("version")
-    return None
+    key = best_match(metadata.keys(), mod_name)
+    if not key or not isinstance(metadata[key], dict):
+        return None
+    return metadata[key].get("version")
 
 
 # ==================== API 安装与还原（对齐 Lumafly 三文件互换） ====================
